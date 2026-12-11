@@ -2481,6 +2481,21 @@ def Depends(  # noqa: N802
             """
         ),
     ] = None,
+    name: Annotated[
+        str | None,
+        Doc(
+            """
+            A name for this dependency when it is declared in `dependencies=[...]`
+            of `FastAPI()`, `APIRouter()`, `include_router()` or a *path operation*
+            decorator.
+
+            *Path operations* below it can then receive the value it returned
+            with `FromRouter(name)`, without calling it again.
+
+            It has no effect on a dependency declared as a parameter.
+            """
+        ),
+    ] = None,
 ) -> Any:
     """
     Declare a FastAPI dependency.
@@ -2516,6 +2531,7 @@ def Depends(  # noqa: N802
         use_cache=use_cache,
         scope=scope,
         max_concurrency=max_concurrency,
+        name=name,
     )
 
 
@@ -2571,6 +2587,21 @@ def Security(  # noqa: N802
             """
         ),
     ] = True,
+    name: Annotated[
+        str | None,
+        Doc(
+            """
+            A name for this dependency when it is declared in `dependencies=[...]`
+            of `FastAPI()`, `APIRouter()`, `include_router()` or a *path operation*
+            decorator.
+
+            *Path operations* below it can then receive the value it returned
+            with `FromRouter(name)`, without calling it again.
+
+            It has no effect on a dependency declared as a parameter.
+            """
+        ),
+    ] = None,
 ) -> Any:
     """
     Declare a FastAPI Security dependency.
@@ -2607,4 +2638,42 @@ def Security(  # noqa: N802
         return [{"item_id": "Foo", "owner": current_user.username}]
     ```
     """
-    return params.Security(dependency=dependency, scopes=scopes, use_cache=use_cache)
+    return params.Security(
+        dependency=dependency, scopes=scopes, use_cache=use_cache, name=name
+    )
+
+
+def FromRouter(  # noqa: N802
+    name: Annotated[
+        str,
+        Doc(
+            """
+            The `name=` of a dependency declared in `dependencies=[...]` of
+            `FastAPI()`, an `APIRouter()`, `include_router()` or the *path
+            operation* decorator, anywhere above this *path operation*.
+            """
+        ),
+    ],
+) -> Any:
+    """
+    Receive the value returned by a named router-level dependency.
+
+    The dependency is still called only once per request, and the parameter gets
+    the same object it returned.
+
+    **Example**
+
+    ```python
+    from typing import Annotated
+
+    from fastapi import APIRouter, Depends, FromRouter
+
+    router = APIRouter(dependencies=[Depends(get_current_user, name="current_user")])
+
+
+    @router.get("/me")
+    async def me(user: Annotated[User, FromRouter("current_user")]):
+        return user
+    ```
+    """
+    return params.FromRouter(name)

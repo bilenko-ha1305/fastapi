@@ -73,9 +73,13 @@ from fastapi.dependencies.utils import (
     _get_flat_body_params,
     _should_embed_body_fields,
     get_dependant,
+    get_dependency_names,
     get_parameterless_sub_dependant,
+    get_router_dependants,
     get_stream_item_type,
     get_typed_return_annotation,
+    is_from_router_check_needed,
+    iter_unresolved_from_router,
     solve_dependencies,
 )
 from fastapi.encoders import jsonable_encoder
@@ -935,12 +939,19 @@ def _build_dependant_with_parameterless_dependencies(
     call: Callable[..., Any],
     dependencies: Sequence[params.Dependency],
 ) -> tuple[Dependant, list[ModelField], bool]:
-    dependant = get_dependant(path=path, call=call, scope="function")
-    for depends in dependencies[::-1]:
-        dependant.dependencies.insert(
-            0,
-            get_parameterless_sub_dependant(depends=depends, path=path),
-        )
+    router_dependants = get_router_dependants(dependencies=dependencies, path=path)
+    named_dependencies = {
+        sub_dependant.router_dependency_name: sub_dependant
+        for sub_dependant in router_dependants
+        if sub_dependant.router_dependency_name is not None
+    }
+    dependant = get_dependant(
+        path=path,
+        call=call,
+        scope="function",
+        named_dependencies=named_dependencies,
+    )
+    dependant.dependencies[0:0] = router_dependants
     body_params = _get_flat_body_params(dependant)
     embed_body_fields = _should_embed_body_fields(body_params)
     return dependant, body_params, embed_body_fields
@@ -1971,6 +1982,34 @@ class _IncludedRouter(BaseRoute):
             except routing.NoMatchFound:
                 pass
         raise routing.NoMatchFound(name, path_params)
+
+
+def check_from_router_dependencies(routes: Sequence[BaseRoute]) -> None:
+    """Fail at startup if a FromRouter() name isn't declared above its route.
+
+    Building every included route here also raises name conflicts at startup.
+    """
+    if not is_from_router_check_needed():
+        return
+    for route_context in iter_route_contexts(routes):
+        route = route_context._effective_route
+        dependant = getattr(route, "dependant", None)
+        if not isinstance(dependant, Dependant):
+            continue
+        for unresolved in iter_unresolved_from_router(dependant):
+            names = get_dependency_names(getattr(route, "dependencies", []))
+            available = ", ".join(repr(name) for name in names) or "none"
+            methods = ",".join(sorted(getattr(route, "methods", None) or [])) or (
+                "WEBSOCKET" if isinstance(route, APIWebSocketRoute) else ""
+            )
+            raise FastAPIError(
+                f"FromRouter({unresolved.from_router!r}) for parameter "
+                f"{unresolved.name!r} of {methods} {route_context.path_format}: no "
+                "dependency with this name is declared with Depends(..., name=...) "
+                "in the dependencies of the app, its routers or the path operation"
+                f" (a router dependency can only read names declared before it). "
+                f"Available names: {available}."
+            )
 
 
 def _iter_included_route_candidates(routes: Sequence[BaseRoute]) -> Iterator[BaseRoute]:

@@ -54,6 +54,12 @@ class Dependant:
     path: str | None = None
     scope: Literal["function", "request", "lifespan"] | None = None
     concurrency: _DependencyConcurrency | None = None
+    # Set on a router-level dependency declared with Depends(name=...).
+    router_dependency_name: str | None = None
+    # Set on a parameter declared with FromRouter(name): the name it reads and
+    # the router-level dependency it resolved to, if any.
+    from_router: str | None = None
+    from_router_target: "Dependant | None" = None
 
 
 _UsesScopesCache = dict[int, tuple[Dependant, bool]]
@@ -71,6 +77,13 @@ class _CallIdentity:
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _CallIdentity) and self.call is other.call
+
+
+def _get_router_value_key(dependant: Dependant) -> DependencyCacheKey:
+    # Per-request slot for a named router-level dependency's result, keyed by the
+    # Dependant itself so FromRouter() gets that exact object, even with
+    # use_cache=False. The scope string can't clash with a real cache key.
+    return (None, (), f"fastapi.FromRouter:{id(dependant)}")
 
 
 def _get_oauth_scopes(*, dependant: Dependant) -> list[str]:

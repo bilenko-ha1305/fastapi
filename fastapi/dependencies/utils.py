@@ -64,12 +64,13 @@ from fastapi.dependencies.models import (
     _get_cache_key,
     _get_computed_scope,
     _get_oauth_scopes,
+    _get_router_value_key,
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
     _UsesScopesCache,
 )
-from fastapi.exceptions import DependencyScopeError
+from fastapi.exceptions import DependencyScopeError, FastAPIError
 from fastapi.logger import logger
 from fastapi.security.oauth2 import SecurityScopes
 from fastapi.types import DependencyCacheKey, UnionType
@@ -147,11 +148,13 @@ def ensure_multipart_is_installed() -> None:
 
 def _get_annotated_info(
     annotation: Any,
-) -> tuple[Any, FieldInfo | params.Depends | None]:
+) -> tuple[Any, FieldInfo | params.Depends | params.FromRouter | None]:
     if get_origin(annotation) is Annotated:
         annotation, *metadata = get_args(annotation)
         for item in reversed(metadata):
-            if isinstance(item, (params.Param, params.Body, params.Depends)):
+            if isinstance(
+                item, (params.Param, params.Body, params.Depends, params.FromRouter)
+            ):
                 return annotation, item
     return annotation, None
 
@@ -162,9 +165,7 @@ def _resolve_depends(depends: params.Depends, annotation: Any) -> params.Depends
     return depends
 
 
-def get_parameterless_sub_dependant(
-    *, depends: params.Dependency, path: str
-) -> Dependant:
+def _resolve_parameterless_depends(depends: params.Dependency) -> params.Depends:
     if not isinstance(depends, params.Depends):
         annotation = depends.__value__ if is_typealiastype(depends) else depends
         type_annotation, marker = _get_annotated_info(annotation)
@@ -176,17 +177,130 @@ def get_parameterless_sub_dependant(
     assert callable(depends.dependency), (
         "A parameter-less dependency must have a callable dependency"
     )
+    return depends
+
+
+def get_parameterless_sub_dependant(
+    *,
+    depends: params.Dependency,
+    path: str,
+    named_dependencies: Mapping[str, Dependant] | None = None,
+) -> Dependant:
+    depends = _resolve_parameterless_depends(depends)
+    assert callable(depends.dependency)
     own_oauth_scopes: list[str] = []
     if isinstance(depends, params.Security) and depends.scopes:
         own_oauth_scopes.extend(depends.scopes)
-    return get_dependant(
+    dependant = get_dependant(
         path=path,
         call=depends.dependency,
         use_cache=depends.use_cache,
         scope=depends.scope,
         concurrency=depends._concurrency,
         own_oauth_scopes=own_oauth_scopes,
+        named_dependencies=named_dependencies,
     )
+    dependant.router_dependency_name = depends.name
+    return dependant
+
+
+def get_router_dependants(
+    *, dependencies: Sequence[params.Dependency], path: str
+) -> list[Dependant]:
+    """Build the parameter-less dependencies of a route's router chain.
+
+    Each one can read the named dependencies declared before it with FromRouter().
+    """
+    global _from_router_check_needed
+    dependants: list[Dependant] = []
+    named: dict[str, Dependant] = {}
+    named_depends: dict[str, params.Depends] = {}
+    for depends in dependencies:
+        resolved = _resolve_parameterless_depends(depends)
+        if resolved.name is not None:
+            # Included routes are built lazily: check their chains at startup.
+            _from_router_check_needed = True
+            previous = named_depends.get(resolved.name)
+            if previous is not None and previous != resolved:
+                raise FastAPIError(
+                    f"The dependency name {resolved.name!r} is used by more than one "
+                    f"dependency for path {path!r}: {previous.dependency!r} and "
+                    f"{resolved.dependency!r}. Names given with Depends(name=...) "
+                    "must be unique along the router chain."
+                )
+        sub_dependant = get_parameterless_sub_dependant(
+            depends=resolved, path=path, named_dependencies=named
+        )
+        dependants.append(sub_dependant)
+        if resolved.name is not None and resolved.name not in named:
+            named[resolved.name] = sub_dependant
+            named_depends[resolved.name] = resolved
+        elif resolved.name is not None:
+            # The same declaration again: it still runs, as before, but
+            # FromRouter() reads the first one.
+            sub_dependant.router_dependency_name = None
+    return dependants
+
+
+def get_dependency_names(dependencies: Sequence[params.Dependency]) -> list[str]:
+    names: list[str] = []
+    for depends in dependencies:
+        name = _resolve_parameterless_depends(depends).name
+        if name is not None and name not in names:
+            names.append(name)
+    return names
+
+
+# Set once any route uses Depends(name=...) or FromRouter(), so apps that use
+# neither skip the startup check.
+_from_router_check_needed = False
+
+
+def is_from_router_check_needed() -> bool:
+    return _from_router_check_needed
+
+
+def _get_from_router_dependant(
+    *,
+    param_name: str,
+    from_router: params.FromRouter,
+    path: str,
+    named_dependencies: Mapping[str, Dependant] | None,
+) -> Dependant:
+    global _from_router_check_needed
+    target = (named_dependencies or {}).get(from_router.name)
+    if target is None:
+        # The route may still be included in a router that declares this name;
+        # FastAPI checks every route once the app starts.
+        _from_router_check_needed = True
+    return Dependant(
+        name=param_name,
+        path=path,
+        from_router=from_router.name,
+        from_router_target=target,
+    )
+
+
+def _get_from_router_targets(dependant: Dependant) -> dict[str, Dependant]:
+    # Rebuilding a dependant for dependency_overrides keeps the FromRouter()
+    # names its original tree resolved.
+    targets: dict[str, Dependant] = {}
+    dependants = [dependant]
+    while dependants:
+        current = dependants.pop()
+        if current.from_router is not None and current.from_router_target is not None:
+            targets[current.from_router] = current.from_router_target
+        dependants.extend(current.dependencies)
+    return targets
+
+
+def iter_unresolved_from_router(dependant: Dependant) -> Iterator[Dependant]:
+    dependants = [dependant]
+    while dependants:
+        current = dependants.pop()
+        if current.from_router is not None and current.from_router_target is None:
+            yield current
+        dependants.extend(reversed(current.dependencies))
 
 
 def _get_flat_body_params(dependant: Dependant) -> list[ModelField]:
@@ -340,6 +454,7 @@ def get_dependant(
     use_cache: bool = True,
     scope: Literal["function", "request", "lifespan"] | None = None,
     concurrency: _DependencyConcurrency | None = None,
+    named_dependencies: Mapping[str, Dependant] | None = None,
 ) -> Dependant:
     dependant = Dependant(
         call=call,
@@ -362,6 +477,16 @@ def get_dependant(
             value=param.default,
             path_param_names=path_param_names,
         )
+        if param_details.from_router is not None and scope != "lifespan":
+            dependant.dependencies.append(
+                _get_from_router_dependant(
+                    param_name=param_name,
+                    from_router=param_details.from_router,
+                    path=path,
+                    named_dependencies=named_dependencies,
+                )
+            )
+            continue
         if scope == "lifespan" and (
             param_details.depends is None or param_details.depends.scope != "lifespan"
         ):
@@ -399,6 +524,7 @@ def get_dependant(
                 use_cache=param_details.depends.use_cache,
                 scope=param_details.depends.scope,
                 concurrency=param_details.depends._concurrency,
+                named_dependencies=named_dependencies,
             )
             dependant.dependencies.append(sub_dependant)
             continue
@@ -448,6 +574,7 @@ class ParamDetails:
     type_annotation: Any
     depends: params.Depends | None
     field: ModelField | None
+    from_router: params.FromRouter | None = None
 
 
 def analyze_param(
@@ -460,6 +587,7 @@ def analyze_param(
     is_path_param = param_name in path_param_names
     field_info = None
     depends = None
+    from_router: params.FromRouter | None = None
     use_annotation: Any = Any
     if is_typealiastype(annotation):
         # unpack in case PEP 695 type syntax is used
@@ -485,6 +613,22 @@ def analyze_param(
             field_info.default = RequiredParam
     elif isinstance(fastapi_annotation, params.Depends):
         depends = fastapi_annotation
+    elif isinstance(fastapi_annotation, params.FromRouter):
+        from_router = fastapi_annotation
+    if isinstance(value, params.FromRouter):
+        assert from_router is None and field_info is None and depends is None, (
+            "Cannot specify a FastAPI annotation in `Annotated` and `FromRouter` as"
+            f" a default value together for {param_name!r}"
+        )
+        from_router = value
+    if from_router is not None:
+        assert not is_path_param, f"Path parameter {param_name!r} cannot use FromRouter"
+        return ParamDetails(
+            type_annotation=type_annotation,
+            depends=None,
+            field=None,
+            from_router=from_router,
+        )
     # Get Depends from default value
     if isinstance(value, params.Depends):
         assert depends is None, (
@@ -665,6 +809,43 @@ async def _solve_generator(
     return await stack.enter_async_context(cm)
 
 
+class _FailedRouterDependency:
+    __slots__ = ("errors",)
+
+    def __init__(self, errors: list[Any]) -> None:
+        self.errors = errors
+
+
+def _add_errors(errors: list[Any], new_errors: Sequence[Any]) -> None:
+    # A failed named router dependency hands its errors to every FromRouter()
+    # that reads it; report each error object once.
+    errors.extend([error for error in new_errors if not _contains(errors, error)])
+
+
+def _contains(items: Sequence[Any], item: Any) -> bool:
+    return any(existing is item for existing in items)
+
+
+def _get_from_router_value(
+    *, dependant: Dependant, dependency_cache: dict[DependencyCacheKey, Any]
+) -> Any:
+    target = dependant.from_router_target
+    if target is None:
+        raise FastAPIError(
+            f"No router dependency named {dependant.from_router!r} for parameter "
+            f"{dependant.name!r} in path {dependant.path!r}. Declare it with "
+            f"Depends(..., name={dependant.from_router!r}) in the dependencies of "
+            "a router that includes this path operation."
+        )
+    key = _get_router_value_key(target)
+    if key not in dependency_cache:  # pragma: no cover
+        raise FastAPIError(
+            f"Router dependency {dependant.from_router!r} was not solved before "
+            f"parameter {dependant.name!r} in path {dependant.path!r}"
+        )
+    return dependency_cache[key]
+
+
 @dataclass
 class SolvedDependency:
     values: dict[str, Any]
@@ -709,6 +890,17 @@ async def solve_dependencies(
     if _uses_scopes_cache is None:
         _uses_scopes_cache = {}
     for sub_dependant in dependant.dependencies:
+        if sub_dependant.from_router is not None:
+            if request is not None:
+                assert sub_dependant.name is not None
+                router_value = _get_from_router_value(
+                    dependant=sub_dependant, dependency_cache=dependency_cache
+                )
+                if isinstance(router_value, _FailedRouterDependency):
+                    _add_errors(errors, router_value.errors)
+                else:
+                    values[sub_dependant.name] = router_value
+            continue
         sub_dependant_cache_key = _get_cache_key(
             dependant=sub_dependant, uses_scopes_cache=_uses_scopes_cache
         )
@@ -726,6 +918,10 @@ async def solve_dependencies(
                 )
             if sub_dependant.name is not None:
                 values[sub_dependant.name] = cache[sub_dependant_cache_key]
+            if sub_dependant.router_dependency_name is not None:
+                dependency_cache[_get_router_value_key(sub_dependant)] = cache[
+                    sub_dependant_cache_key
+                ]
             continue
         sub_dependant.call = cast(Callable[..., Any], sub_dependant.call)
         call = sub_dependant.call
@@ -746,6 +942,7 @@ async def solve_dependencies(
                 parent_oauth_scopes=_get_oauth_scopes(dependant=sub_dependant),
                 scope=sub_dependant.scope,
                 concurrency=sub_dependant.concurrency,
+                named_dependencies=_get_from_router_targets(sub_dependant),
             )
 
         solved_result = await solve_dependencies(
@@ -762,7 +959,11 @@ async def solve_dependencies(
         )
         background_tasks = solved_result.background_tasks
         if solved_result.errors:
-            errors.extend(solved_result.errors)
+            _add_errors(errors, solved_result.errors)
+            if sub_dependant.router_dependency_name is not None:
+                dependency_cache[_get_router_value_key(sub_dependant)] = (
+                    _FailedRouterDependency(solved_result.errors)
+                )
             continue
         if request is None and sub_dependant.scope != "lifespan":
             # Its children may need startup, but this dependency runs during a request.
@@ -797,6 +998,8 @@ async def solve_dependencies(
             values[sub_dependant.name] = solved
         if sub_dependant_cache_key not in dependency_cache:
             dependency_cache[sub_dependant_cache_key] = solved
+        if sub_dependant.router_dependency_name is not None:
+            dependency_cache[_get_router_value_key(sub_dependant)] = solved
     if request is None:
         return SolvedDependency(
             values, errors, background_tasks, response, dependency_cache

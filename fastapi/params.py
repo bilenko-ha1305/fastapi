@@ -794,6 +794,8 @@ class Depends:
     use_cache: bool = True
     scope: Literal["function", "request", "lifespan"] | None = None
     max_concurrency: int | None = field(default=None, kw_only=True)
+    # Name under which a router-level dependency can be read with FromRouter().
+    name: str | None = field(default=None, kw_only=True)
     # Identity prevents typing.Annotated from merging independent declarations.
     # Keep this init field so dataclasses.replace preserves it when inferring
     # the dependency callable from an annotation.
@@ -802,6 +804,8 @@ class Depends:
     )
 
     def __post_init__(self) -> None:
+        if self.name is not None and (not isinstance(self.name, str) or not self.name):
+            raise ValueError("Depends(name=...) must be a non-empty string")
         if self.scope == "lifespan" and not self.use_cache:
             raise ValueError('Depends(scope="lifespan") requires use_cache=True')
         if self.max_concurrency is None:
@@ -822,6 +826,15 @@ class Depends:
 @dataclass(frozen=True)
 class Security(Depends):
     scopes: Sequence[str] | None = None
+
+
+@dataclass(frozen=True)
+class FromRouter:
+    name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("FromRouter() requires a non-empty dependency name")
 
 
 Dependency: TypeAlias = Depends | TypeForm[Any]

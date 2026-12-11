@@ -1059,6 +1059,7 @@ class FastAPI(Starlette):
     def build_middleware_stack(self) -> ASGIApp:
         # Duplicate/override from Starlette to add AsyncExitStackMiddleware
         # inside of ExceptionMiddleware, inside of custom user middlewares
+        routing.check_from_router_dependencies(self.router.routes)
         debug = self.debug
         error_handler = None
         exception_handlers: dict[Any, ExceptionHandler] = {}
